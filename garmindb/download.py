@@ -4,6 +4,7 @@ __author__ = "Tom Goetz"
 __copyright__ = "Copyright Tom Goetz"
 __license__ = "GPL"
 
+import io
 import os
 import sys
 import re
@@ -12,6 +13,7 @@ import datetime
 import time
 import tempfile
 import zipfile
+import zlib
 import json
 
 import fitfile.conversions as conversions
@@ -242,59 +244,64 @@ class Download():
         except GarminConnectAuthError as e:
             root_logger.error("Exception getting activity summary: %s", e)
 
-    def __save_activity_details(self, directory, activity_id_str):
-        """Download activity details and save it if it doesn't exist on disk or the download is newer. Return True if saved."""
-        root_logger.debug("save_activity_details")
-        json_filename = f'{directory}/activity_details_{activity_id_str}'
-        full_filename = f'{json_filename}.json'
+    def __get_new_activity_details(self, full_filename, activity_id_str):
+        """Download activity details. Return them if they don't exist on disk or the download is newer, otherwise None."""
+        root_logger.debug("get_new_activity_details")
         url = f'{self.garmin_connect_activity_service_url}/{activity_id_str}'
         try:
             json_data = self.garmin.connectapi(url)
-            exists = os.path.isfile(full_filename)
-            if exists:
-                existing_activity_json = self._load_json_from_file(full_filename)
-                existing_date = existing_activity_json['metadataDTO']['lastUpdateDate']
-                new_date = json_data['metadataDTO']['lastUpdateDate']
-                if new_date > existing_date:
-                    self._save_json_to_file(full_filename, json_data, 'Updating')
-                    return True
-                root_logger.info("Skipping existing and up-to-date %s", full_filename)
-                return False
-            self._save_json_to_file(full_filename, json_data, 'Saving')
-            return True
         except GarminConnectAuthError as e:
             root_logger.error("Exception getting activity details %s", e)
+            return None
+        if os.path.isfile(full_filename):
+            existing_activity_json = self._load_json_from_file(full_filename)
+            existing_date = existing_activity_json['metadataDTO']['lastUpdateDate']
+            new_date = json_data['metadataDTO']['lastUpdateDate']
+            if new_date <= existing_date:
+                root_logger.info("Skipping existing and up-to-date %s", full_filename)
+                return None
+        return json_data
 
-    def __save_activity_file(self, activity_id_str):
+    def __save_activity_file(self, directory, activity_id_str):
+        """Download and unzip the activity file. Return False if that failed and should be tried again on the next run."""
         root_logger.info("save_activity_file: %s", activity_id_str)
-        zip_filename = f'{self.temp_dir}/activity_{activity_id_str}.zip'
         url = f'{self.garmin_connect_download_service_url}/activity/{activity_id_str}'
         try:
-            self.save_binary_file(zip_filename, url)
-        except GarminConnectAuthError as e:
+            with zipfile.ZipFile(io.BytesIO(self.garmin.download(url))) as files_zip:
+                files_zip.extractall(directory)
+        except GarminConnectNotFoundError:
+            # e.g. an activity entered by hand
+            root_logger.info("No activity file for %s", activity_id_str)
+        except (GarminConnectAuthError, zipfile.BadZipFile, zlib.error) as e:
             root_logger.error("Exception downloading activity file: %s", e)
+            return False
+        return True
 
     def get_activity(self, directory, activity, overwrite):
         activity_id_str = str(activity['activityId'])
         activity_name_str = conversions.printable(activity.get('activityName'))
-        if self.__save_activity_details(directory, activity_id_str):
+        details_filename = f'{directory}/activity_details_{activity_id_str}.json'
+        details = self.__get_new_activity_details(details_filename, activity_id_str)
+        if details is not None:
             root_logger.info("get_activity: %s (%s)", activity_name_str, activity_id_str)
             self.save_json_to_file(f'{directory}/activity_{activity_id_str}', activity)
             if not os.path.isfile(f'{directory}/{activity_id_str}.fit') or overwrite:
-                self.__save_activity_file(activity_id_str)
+                file_done = self.__save_activity_file(directory, activity_id_str)
             else:
                 root_logger.info("get_activity: skipping download of %s, already present", activity_id_str)
+                file_done = True
+            # Saved last: once the details are on disk, later runs skip the activity.
+            if file_done:
+                self._save_json_to_file(details_filename, details, 'Saving')
         # pause for a second between every page access
         time.sleep(1)
 
     def get_activities(self, directory, count, overwrite=False):
         """Download activities files from Garmin Connect and save the raw files."""
-        self.temp_dir = tempfile.mkdtemp()
-        logger.info("Getting activities: '%s' (%d) temp %s", directory, count, self.temp_dir)
+        logger.info("Getting activities: '%s' (%d)", directory, count)
         activities = self.__get_activity_summaries(0, count)
         for activity in progress(activities or [], 'Downloading activities', unit='activities', simple_output=self.simple_output):
             self.get_activity(directory, activity, overwrite)
-        self.__unzip_files(directory)
 
     def get_activity_types(self, directory, overwrite):
         """Download the activity types from Garmin Connect and save to a JSON file."""

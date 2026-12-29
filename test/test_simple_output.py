@@ -202,7 +202,7 @@ class TestSimpleOutput(unittest.TestCase):
             with patch('garmindb.download.tempfile.mkdtemp', return_value=self.directory.name), \
                     patch.object(download, '_Download__get_monitoring_day'), patch.object(download, '_Download__unzip_files'), \
                     patch.object(download, '_Download__get_activity_summaries', return_value=[{'activityId': 123}]), \
-                    patch.object(download, '_Download__save_activity_details'), patch.object(download, '_Download__save_activity_file'), \
+                    patch.object(download, '_Download__get_new_activity_details', return_value=None), \
                     contextlib.redirect_stderr(output):
                 download.get_monitoring(lambda year: self.directory.name, day, 1)
                 download.get_activities(self.directory.name, 1)

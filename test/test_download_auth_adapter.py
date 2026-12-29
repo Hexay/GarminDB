@@ -4,15 +4,17 @@ __author__ = "Ilya Verchenko"
 __copyright__ = "Copyright Ilya Verchenko"
 __license__ = "GPL"
 
+import io
 import json
 import datetime
 import os
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from garmindb.download import Download
-from garmindb.garmin_connect_auth_adapter import GarminConnectRateLimitError
+from garmindb.garmin_connect_auth_adapter import GarminConnectAuthError, GarminConnectNotFoundError, GarminConnectRateLimitError
 
 
 class FakeConfig:
@@ -47,6 +49,103 @@ class FakeAdapter:
     def download(self, path):
         self.download_calls.append(path)
         return b"binary-data"
+
+
+class FakeActivitiesAdapter(FakeAdapter):
+    """Answers with three activities, newest first. Entries in errors are raised instead of returning the activity file."""
+
+    activity_ids = [3, 2, 1]
+
+    def __init__(self, gc_config):
+        super().__init__(gc_config)
+        self.errors = {}
+        self.last_update = "2024-01-01T00:00:00.0"
+
+    def connectapi(self, path, **kwargs):
+        super().connectapi(path, **kwargs)
+        if path == Download.garmin_connect_activity_search_url:
+            return [{"activityId": activity_id, "activityName": "Run"} for activity_id in self.activity_ids]
+        return {"activityId": int(path.rsplit("/", 1)[1]), "metadataDTO": {"lastUpdateDate": self.last_update}}
+
+    def download(self, path):
+        super().download(path)
+        activity_id = int(path.rsplit("/", 1)[1])
+        if activity_id in self.errors:
+            raise self.errors[activity_id]
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as files_zip:
+            files_zip.writestr(f"{activity_id}_ACTIVITY.fit", b"fit data")
+        return buffer.getvalue()
+
+
+class TestActivityFiles(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.directory = temp_dir.name
+        with patch("garmindb.download.GarminConnectAuthAdapter", FakeActivitiesAdapter):
+            self.download = Download(FakeConfig(self.directory))
+        self.adapter = self.download.garmin
+
+    def run_download(self):
+        """Download all activities and return the ids of the activity files that were requested."""
+        self.adapter.download_calls = []
+        with patch("garmindb.download.time.sleep"):
+            self.download.get_activities(self.directory, 10)
+        return self.requested()
+
+    def requested(self):
+        return [int(path.rsplit("/", 1)[1]) for path in self.adapter.download_calls]
+
+    def on_disk(self, name_format):
+        return [activity_id for activity_id in self.adapter.activity_ids if os.path.isfile(os.path.join(self.directory, name_format.format(activity_id)))]
+
+    def test_healthy_run_requests_each_file_once(self):
+        self.assertEqual(self.run_download(), [3, 2, 1])
+        self.assertEqual(self.on_disk("{}_ACTIVITY.fit"), [3, 2, 1])
+        self.assertEqual(self.on_disk("activity_{}.json"), [3, 2, 1])
+        self.assertEqual(self.on_disk("activity_details_{}.json"), [3, 2, 1])
+
+        self.assertEqual(self.run_download(), [])
+
+    def test_updated_activity_is_requested_again(self):
+        self.run_download()
+        self.adapter.last_update = "2024-02-01T00:00:00.0"
+
+        self.assertEqual(self.run_download(), [3, 2, 1])
+        self.assertEqual(self.run_download(), [])
+
+    def test_interrupted_run_keeps_files_and_next_run_gets_the_rest(self):
+        for error in (GarminConnectRateLimitError("too many requests (HTTP 429)"), KeyboardInterrupt()):
+            with self.subTest(error=repr(error)):
+                self.setUp()
+                self.adapter.errors = {2: error}
+                with self.assertRaises(type(error)):
+                    self.run_download()
+                self.assertEqual(self.on_disk("{}_ACTIVITY.fit"), [3])
+
+                self.adapter.errors = {}
+                self.assertEqual(self.run_download(), [2, 1])
+                self.assertEqual(self.on_disk("{}_ACTIVITY.fit"), [3, 2, 1])
+
+    def test_failed_file_is_tried_again_on_the_next_run(self):
+        for error in (GarminConnectAuthError("server error (503)"), zipfile.BadZipFile("not a zip file")):
+            with self.subTest(error=repr(error)):
+                self.setUp()
+                self.adapter.errors = {2: error}
+                self.assertEqual(self.run_download(), [3, 2, 1])
+                self.assertEqual(self.on_disk("{}_ACTIVITY.fit"), [3, 1])
+
+                self.adapter.errors = {}
+                self.assertEqual(self.run_download(), [2])
+                self.assertEqual(self.on_disk("{}_ACTIVITY.fit"), [3, 2, 1])
+
+    def test_activity_without_file_is_requested_once(self):
+        self.adapter.errors = {2: GarminConnectNotFoundError("not found (404)")}
+        self.assertEqual(self.run_download(), [3, 2, 1])
+        self.assertEqual(self.on_disk("activity_details_{}.json"), [3, 2, 1])
+
+        self.assertEqual(self.run_download(), [])
 
 
 class TestDownloadAuthAdapter(unittest.TestCase):
